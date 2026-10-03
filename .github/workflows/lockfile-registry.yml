@@ -1,0 +1,45 @@
+name: Lockfile Registry
+
+# Single responsibility: enforce the canonical registry host invariant in
+# package-lock.json. It does not build, test, or install dependencies.
+#
+# Why this exists: npm writes `resolved` using the registry that performed the
+# resolution, so running `npm install <pkg>` on a machine configured with a
+# third-party mirror writes that machine-specific host back into the lockfile.
+# Other environments then get a default `npm ci` pointing at a host they may
+# not be able to reach.
+#
+# Developer mirrors stay usable: npm's default `replace-registry-host=npmjs`
+# substitutes the configured registry at fetch time, so a canonical lockfile
+# still installs through whatever mirror a developer configures.
+
+on:
+  # No branch filter on push: the regression is introduced by a developer's
+  # local resolution, so every branch should get the signal immediately.
+  push:
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lockfile-registry-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  canonical-registry-host:
+    name: Canonical registry host
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # The validator imports only node:fs and node:path, so no install step is
+      # needed. Checking the lockfile must not itself depend on installing from
+      # the registry under validation.
+      - name: Validate canonical registry host
+        run: node scripts/check-lockfile-registry.mjs
