@@ -1,6 +1,6 @@
 {
   "packName": "chinese-aesthetic",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "东方空间美学语法规则包 — 从《画筌》等古典画论蒸馏的设计意向到工程策略映射",
   "rules": [
     {
@@ -64,6 +64,7 @@
       "patches": [
         { "op": "replace", "path": "/materials/0/roughness/value", "value": 0.28 }
       ],
+      "priority": 100,
       "severity": "P1_WARNING",
       "reason": "打破合成塑料光泽，将过低粗糙度拉回物理合理区间；微划痕扰动预留至运行时 PBR 扩展层"
     },
@@ -78,6 +79,7 @@
       "patches": [
         { "op": "replace", "path": "/composition/negativeSpaceRatio/value", "value": 0.48 }
       ],
+      "priority": 100,
       "severity": "P1_WARNING",
       "reason": "强制负空间进入 40%-60% 呼吸区间，避免 AI 常见的构图过满；网格边距预留至运行时布局扩展层"
     },

@@ -5,11 +5,13 @@
  * 转换为 ValidatedDesignIR。
  *
  * 流水线：
- *   Rule Evaluator → Mutation Planner → Deterministic Sorter → RFC 6902 Applier → Audit & Scoring
+ *   Rule Evaluator → Mutation Planner → Collision Resolver → Deterministic Sorter
+ *   → RFC 6902 Applier → Audit & Scoring
  *
  * 核心约束：
  * - 100% 纯函数幂等性，严禁外部副作用
- * - 补丁按 audit.ruleId 字典序（ASCII 升序）排序（PATCH DETERMINISM）
+ * - 补丁按 audit.ruleId ASCII 码位升序排序（PATCH DETERMINISM，不依赖运行环境 locale）
+ * - 同一 targetPath 的多条规则由显式 priority 裁决，而非排序副产品（COLLISION POLICY）
  * - 被 replace/add 变更的度量参数标记为 grammar-derived
  * - ValidatedDesignIR 严禁注入自身 hash（Hash Flow Contract）
  * - sourceRef.rawIRHash 严格透传
@@ -58,6 +60,12 @@ export interface GrammarRule {
   patches?: GrammarRulePatch[];
   /** 可选：英文描述，用于审计与文档 */
   description?: string;
+  /**
+   * 可选：同一写入路径发生碰撞时的显式业务优先级。
+   * 缺省 0（向后兼容）。数值大者胜出；最高优先级并列且写入值不同 → PATCH_ORDER_VIOLATION。
+   * severity 表示审计风险等级，不参与此裁决。
+   */
+  priority?: number;
   severity: "P0_CRITICAL" | "P1_WARNING" | "P2_INFO";
   reason: string;
 }
@@ -101,6 +109,14 @@ const DEFAULT_WEIGHTS: ComplianceScoringWeights = {
   materials: 0.20,
 };
 
+/** 参与路径碰撞裁决的写入类操作 */
+const COLLIDABLE_OPS: ReadonlySet<RFC6902Op["op"]> = new Set(["replace", "add", "remove"]);
+
+/** ASCII 码位比较，跨 locale 确定性（localeCompare 依赖环境排序规则，不可用于契约） */
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 // ============================================================================
 // PatchEngine 核心类
 // ============================================================================
@@ -117,24 +133,27 @@ export class PatchEngine {
     const evaluations = this.evaluateRules(rawIR);
 
     // 2. 构建补丁
-    const patches = this.buildPatches(evaluations);
+    const candidatePatches = this.buildPatches(evaluations);
 
-    // 3. 确定性排序（PATCH DETERMINISM）
+    // 3. 同路径碰撞裁决（COLLISION POLICY）——落败补丁在应用前被剔除
+    const patches = this.resolveCollisions(candidatePatches);
+
+    // 4. 确定性排序（PATCH DETERMINISM）
     const sortedPatches = this.sortPatches(patches);
 
-    // 4. 从 rawIR 构建 ValidatedSceneGraph 副本（P0 物理同构，结构一致）
+    // 5. 从 rawIR 构建 ValidatedSceneGraph 副本（P0 物理同构，结构一致）
     const sceneGraph = this.buildSceneGraph(rawIR);
 
-    // 5. 应用 RFC 6902 补丁
+    // 6. 应用 RFC 6902 补丁
     const stats = this.applyPatches(sceneGraph, sortedPatches);
 
-    // 6. 计算合规分
+    // 7. 计算合规分
     const complianceScore = ScoringEngine.computeComplianceScore(
       stats.ruleInputs,
       DEFAULT_WEIGHTS,
     );
 
-    // 7. 组装 ValidatedDesignIR
+    // 8. 组装 ValidatedDesignIR
     return {
       $schema: "https://json-schema.org/draft/2020-12/schema",
       meta: {
@@ -291,11 +310,92 @@ export class PatchEngine {
   }
 
   /**
-   * 阶段 3：Deterministic Sorter
-   * 按 audit.ruleId 字典序（ASCII 升序）排序
+   * 阶段 3：Collision Resolver
+   *
+   * 所有规则均对 ORIGINAL_IR 一次性求值，故同一写入路径可被多条规则同时命中。
+   * 此前终值由 ruleId 排序 + 线性覆盖的副产品决定（规则命名 → 业务优先级的隐式耦合）。
+   * 现以规则声明的 priority 显式裁决，落败补丁在应用前剔除，使
+   * patches / mutationsApplied / violations 只反映真正落地的变更。
+   *
+   * 数组追加（路径以 /- 结尾）与非写入操作（move/copy/test）不参与裁决。
+   */
+  private resolveCollisions(patches: RFC6902Op[]): RFC6902Op[] {
+    const groups = new Map<string, RFC6902Op[]>();
+    const passthrough: RFC6902Op[] = [];
+
+    for (const patch of patches) {
+      if (!COLLIDABLE_OPS.has(patch.op) || patch.path.endsWith("/-")) {
+        passthrough.push(patch);
+        continue;
+      }
+      const group = groups.get(patch.path);
+      if (group) {
+        group.push(patch);
+      } else {
+        groups.set(patch.path, [patch]);
+      }
+    }
+
+    const winners: RFC6902Op[] = [];
+
+    for (const [path, group] of groups) {
+      if (group.length === 1) {
+        winners.push(group[0]);
+        continue;
+      }
+
+      const maxPriority = Math.max(...group.map((p) => this.priorityOf(p.audit.ruleId)));
+      const contenders = group
+        .filter((p) => this.priorityOf(p.audit.ruleId) === maxPriority)
+        .sort((a, b) => compareAscii(a.audit.ruleId, b.audit.ruleId));
+
+      if (contenders.length > 1 && !this.isSameWrite(contenders)) {
+        const ids = contenders.map((p) => p.audit.ruleId).join(", ");
+        throw new CompilerError(
+          CompilerErrorCode.PATCH_ORDER_VIOLATION,
+          `同一路径 ${path} 上多条规则并列最高优先级 ${maxPriority} 且写入值不同：${ids}。` +
+            `请在 grammar pack 中为其声明不同的 priority。`,
+        );
+      }
+
+      winners.push(contenders[0]);
+    }
+
+    return [...passthrough, ...winners];
+  }
+
+  /** 读取规则声明的碰撞优先级，缺省 0 */
+  private priorityOf(ruleId: string): number {
+    return this.grammar.rules.find((r) => r.ruleId === ruleId)?.priority ?? 0;
+  }
+
+  /** 判断一组同路径补丁是否写入完全相同的结果（相同则不构成冲突） */
+  private isSameWrite(patches: RFC6902Op[]): boolean {
+    const [first, ...rest] = patches;
+    return rest.every((p) => {
+      if (p.op !== first.op) return false;
+      if (p.op === "remove" || first.op === "remove") return p.op === first.op;
+      return deepEqual(
+        (p as Extract<RFC6902Op, { op: "add" | "replace" }>).value,
+        (first as Extract<RFC6902Op, { op: "add" | "replace" }>).value,
+      );
+    });
+  }
+
+  /** 读取规则声明的审计风险等级；规则缺失时回退到调用点的既有字面量 */
+  private severityOf(
+    ruleId: string,
+    fallback: "P0_CRITICAL" | "P1_WARNING" | "P2_INFO",
+  ): "P0_CRITICAL" | "P1_WARNING" | "P2_INFO" {
+    return this.grammar.rules.find((r) => r.ruleId === ruleId)?.severity ?? fallback;
+  }
+
+  /**
+   * 阶段 4：Deterministic Sorter
+   * 按 audit.ruleId ASCII 码位升序排序（不依赖运行环境 locale）
    */
   private sortPatches(patches: RFC6902Op[]): RFC6902Op[] {
-    return [...patches].sort((a, b) => a.audit.ruleId.localeCompare(b.audit.ruleId));
+    return [...patches].sort((a, b) => compareAscii(a.audit.ruleId, b.audit.ruleId));
   }
 
   /**
@@ -313,7 +413,7 @@ export class PatchEngine {
   }
 
   /**
-   * 阶段 4：RFC 6902 Applier
+   * 阶段 5：RFC 6902 Applier
    * 顺序应用补丁到 sceneGraph，记录统计信息
    */
   private applyPatches(sceneGraph: ValidatedSceneGraph, patches: RFC6902Op[]): ApplyStats {
@@ -332,7 +432,7 @@ export class PatchEngine {
           stats.mutationsApplied++;
           stats.violations.push({
             ruleId: patch.audit.ruleId,
-            severity: "P1_WARNING",
+            severity: this.severityOf(patch.audit.ruleId, "P1_WARNING"),
             actionTaken: "MUTATED",
             message: patch.audit.reason,
           });
@@ -344,7 +444,7 @@ export class PatchEngine {
           stats.mutationsApplied++;
           stats.violations.push({
             ruleId: patch.audit.ruleId,
-            severity: "P1_WARNING",
+            severity: this.severityOf(patch.audit.ruleId, "P1_WARNING"),
             actionTaken: "MUTATED",
             message: patch.audit.reason,
           });
@@ -356,7 +456,7 @@ export class PatchEngine {
           stats.mutationsApplied++;
           stats.violations.push({
             ruleId: patch.audit.ruleId,
-            severity: "P0_CRITICAL",
+            severity: this.severityOf(patch.audit.ruleId, "P0_CRITICAL"),
             actionTaken: "MUTATED",
             message: patch.audit.reason,
           });

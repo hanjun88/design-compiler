@@ -118,6 +118,14 @@ function makeAudit(ruleId = "TEST-RULE-01"): AuditMetadata {
   return { ruleId, principle: "test", reason: "test reason" };
 }
 
+
+/** 加载仓库实际发布的 grammar pack（而非测试内构造的简化版） */
+function loadRealGrammar(): GrammarRulePack {
+  return JSON.parse(
+    fs.readFileSync(path.join(__dirname, "..", "..", "config", "grammar-rules.json"), "utf8"),
+  ) as GrammarRulePack;
+}
+
 // ========== 测试套件 ==========
 
 describe("Patch Engine — RFC 6902 AST-to-AST 转译器", () => {
@@ -374,5 +382,231 @@ describe("Patch Engine — RFC 6902 AST-to-AST 转译器", () => {
 
     // 输入不被修改
     expect(rawIR.composition.negativeSpaceRatio.value).toBe(0.20);
+  });
+
+  // ==========================================================================
+  // 同路径碰撞裁决（COLLISION POLICY）—— 使用仓库实际 grammar pack
+  // ==========================================================================
+
+  // TC-COLLISION-01: negativeSpaceRatio 重叠区
+  test("TC-COLLISION-01 negativeSpaceRatio=0.30: CA-RULE-01 与 ANTI-AI-02 同时命中，高 priority 的 ANTI-AI-02 胜出", () => {
+    const grammar = loadRealGrammar();
+    const engine = new PatchEngine(grammar);
+    const rawIR = makeRawIR({ negativeSpaceRatio: 0.30 });
+
+    // 前提：两条规则的原始 condition 均被 0.30 满足
+    const xushi = grammar.rules.find((r) => r.ruleId === "CA-RULE-01-XUSHI") as GrammarRule;
+    const antiAi02 = grammar.rules.find((r) => r.ruleId === "ANTI-AI-02") as GrammarRule;
+    expect(0.30 < (xushi.condition.value as number)).toBe(true);
+    expect(0.30 < (antiAi02.condition.value as number)).toBe(true);
+    expect((antiAi02.priority ?? 0) > (xushi.priority ?? 0)).toBe(true);
+
+    const result = engine.compile(rawIR);
+    const onPath = result.patches.filter((p) => p.path === "/composition/negativeSpaceRatio/value");
+
+    // 落败补丁在应用前被剔除：该路径只剩一个补丁
+    expect(onPath.length).toBe(1);
+    expect(onPath[0].audit.ruleId).toBe("ANTI-AI-02");
+    expect(result.validated.composition.negativeSpaceRatio.value).toBe(0.48);
+    expect(result.validated.composition.negativeSpaceRatio.derivedFrom).toBe("ANTI-AI-02");
+
+    // 落败方不得出现在 patches / violations 中
+    expect(result.patches.some((p) => p.audit.ruleId === "CA-RULE-01-XUSHI")).toBe(false);
+    expect(result.auditReport.violations.some((v) => v.ruleId === "CA-RULE-01-XUSHI")).toBe(false);
+
+    // mutationsApplied 只统计真正落地的变更
+    expect(result.auditReport.mutationsApplied).toBe(result.patches.length);
+
+    // 确定性：重复编译同值
+    expect(engine.compile(rawIR).validated.composition.negativeSpaceRatio.value).toBe(0.48);
+  });
+
+  // TC-COLLISION-02: negativeSpaceRatio 仅 ANTI-AI-02 覆盖的区间
+  test("TC-COLLISION-02 negativeSpaceRatio=0.37: 仅 ANTI-AI-02 命中，终值 0.48 不变", () => {
+    const engine = new PatchEngine(loadRealGrammar());
+    const result = engine.compile(makeRawIR({ negativeSpaceRatio: 0.37 }));
+    const onPath = result.patches.filter((p) => p.path === "/composition/negativeSpaceRatio/value");
+
+    expect(onPath.length).toBe(1);
+    expect(onPath[0].audit.ruleId).toBe("ANTI-AI-02");
+    expect(result.validated.composition.negativeSpaceRatio.value).toBe(0.48);
+    expect(result.patches.some((p) => p.audit.ruleId === "CA-RULE-01-XUSHI")).toBe(false);
+  });
+
+  // TC-COLLISION-03: roughness 重叠区
+  test("TC-COLLISION-03 roughness=0.10: CA-RULE-03 与 ANTI-AI-01 同时命中，高 priority 的 ANTI-AI-01 胜出", () => {
+    const grammar = loadRealGrammar();
+    const engine = new PatchEngine(grammar);
+    const rawIR = makeRawIR({ roughness: 0.10 });
+
+    const cangrun = grammar.rules.find((r) => r.ruleId === "CA-RULE-03-CANGRUN") as GrammarRule;
+    const antiAi01 = grammar.rules.find((r) => r.ruleId === "ANTI-AI-01") as GrammarRule;
+    expect(0.10 < (cangrun.condition.value as number)).toBe(true);
+    expect(0.10 < (antiAi01.condition.value as number)).toBe(true);
+    expect((antiAi01.priority ?? 0) > (cangrun.priority ?? 0)).toBe(true);
+
+    const result = engine.compile(rawIR);
+    const onPath = result.patches.filter((p) => p.path === "/materials/0/roughness/value");
+
+    expect(onPath.length).toBe(1);
+    expect(onPath[0].audit.ruleId).toBe("ANTI-AI-01");
+    expect(result.validated.materials[0].roughness.value).toBe(0.28);
+    expect(result.validated.materials[0].roughness.derivedFrom).toBe("ANTI-AI-01");
+
+    expect(result.patches.some((p) => p.audit.ruleId === "CA-RULE-03-CANGRUN")).toBe(false);
+    expect(result.auditReport.violations.some((v) => v.ruleId === "CA-RULE-03-CANGRUN")).toBe(false);
+    expect(result.auditReport.mutationsApplied).toBe(result.patches.length);
+  });
+
+  // TC-COLLISION-04: roughness 仅 CA-RULE-03 覆盖的区间
+  test("TC-COLLISION-04 roughness=0.30: 仅 CA-RULE-03 命中，终值 0.70 不变", () => {
+    const engine = new PatchEngine(loadRealGrammar());
+    const result = engine.compile(makeRawIR({ roughness: 0.30 }));
+    const onPath = result.patches.filter((p) => p.path === "/materials/0/roughness/value");
+
+    expect(onPath.length).toBe(1);
+    expect(onPath[0].audit.ruleId).toBe("CA-RULE-03-CANGRUN");
+    expect(result.validated.materials[0].roughness.value).toBe(0.70);
+    expect(result.patches.some((p) => p.audit.ruleId === "ANTI-AI-01")).toBe(false);
+  });
+
+  // TC-COLLISION-05: 并列最高优先级且写入值不同 → 拒绝，而非由 ruleId 排序静默裁决
+  test("TC-COLLISION-05 priority 并列且值不同: 抛出 PATCH_ORDER_VIOLATION", () => {
+    const tiedGrammar: GrammarRulePack = {
+      packName: "test",
+      version: "1.0.0",
+      description: "tied priority",
+      rules: [
+        {
+          ruleId: "AAA-RULE",
+          principle: "甲",
+          category: "composition",
+          targetPath: "/composition/negativeSpaceRatio/value",
+          condition: { operator: "<", value: 0.40 },
+          mutation: { op: "replace", value: 0.41 },
+          priority: 5,
+          severity: "P1_WARNING",
+          reason: "甲",
+        },
+        {
+          ruleId: "ZZZ-RULE",
+          principle: "乙",
+          category: "composition",
+          targetPath: "/composition/negativeSpaceRatio/value",
+          condition: { operator: "<", value: 0.40 },
+          mutation: { op: "replace", value: 0.52 },
+          priority: 5,
+          severity: "P2_INFO",
+          reason: "乙",
+        },
+      ],
+    };
+
+    const engine = new PatchEngine(tiedGrammar);
+    expect(() => engine.compile(makeRawIR({ negativeSpaceRatio: 0.30 }))).toThrow(CompilerError);
+    try {
+      engine.compile(makeRawIR({ negativeSpaceRatio: 0.30 }));
+    } catch (e) {
+      expect((e as CompilerError).code).toBe(CompilerErrorCode.PATCH_ORDER_VIOLATION);
+    }
+  });
+
+  // ==========================================================================
+  // severity 传播
+  // ==========================================================================
+
+  // TC-SEVERITY-01: CA-RULE-03 声明 P2_INFO，报告必须为 P2_INFO
+  test("TC-SEVERITY-01 CA-RULE-03-CANGRUN violation severity = P2_INFO（不再硬编码 P1_WARNING）", () => {
+    const grammar = loadRealGrammar();
+    expect(grammar.rules.find((r) => r.ruleId === "CA-RULE-03-CANGRUN")?.severity).toBe("P2_INFO");
+
+    const result = new PatchEngine(grammar).compile(makeRawIR({ roughness: 0.30 }));
+    const v = result.auditReport.violations.find((x) => x.ruleId === "CA-RULE-03-CANGRUN");
+    expect(v).toBeDefined();
+    expect(v?.severity).toBe("P2_INFO");
+  });
+
+  // TC-SEVERITY-02: CA-RULE-04 / CA-RULE-05 同样为 P2_INFO
+  test("TC-SEVERITY-02 CA-RULE-04-SHEJI 与 CA-RULE-05-JINGMO violation severity = P2_INFO", () => {
+    const grammar = loadRealGrammar();
+    const result = new PatchEngine(grammar).compile(
+      makeRawIR({ temperatureBias: 0.55, symmetry: 0.95 }),
+    );
+
+    const sheji = result.auditReport.violations.find((x) => x.ruleId === "CA-RULE-04-SHEJI");
+    const jingmo = result.auditReport.violations.find((x) => x.ruleId === "CA-RULE-05-JINGMO");
+    expect(sheji?.severity).toBe("P2_INFO");
+    expect(jingmo?.severity).toBe("P2_INFO");
+
+    // P1 规则仍报告 P1
+    const p1 = result.auditReport.violations.find((x) => x.ruleId === "ANTI-AI-02");
+    if (p1) expect(p1.severity).toBe("P1_WARNING");
+  });
+
+  // ==========================================================================
+  // 排序契约
+  // ==========================================================================
+
+  // TC-ORDER-01: 比较器为 ASCII 码位序，不是 locale 敏感的 localeCompare
+  test("TC-ORDER-01 Deterministic comparator: 大小写/下划线混合的 ruleId 按 ASCII 码位排序", () => {
+    // ASCII: "A"(65) < "_"(95) < "a"(97)。localeCompare 在多数 locale 下会把 "a" 排到 "_" 之前，
+    // 且常把小写排在同字母大写之前 —— 这两种差异都会在此暴露。
+    const ids = ["B_RULE", "B-RULE", "aRULE", "ARULE"];
+    const syntheticGrammar: GrammarRulePack = {
+      packName: "test",
+      version: "1.0.0",
+      description: "ascii order",
+      rules: ids.map((ruleId, i) => ({
+        ruleId,
+        principle: "序",
+        category: "composition" as const,
+        // 四条规则写入四个不同路径，彼此不构成碰撞
+        targetPath: [
+          "/composition/negativeSpaceRatio/value",
+          "/composition/symmetry/value",
+          "/color/temperatureBias/value",
+          "/materials/0/roughness/value",
+        ][i],
+        // i=0 留白<0.50、i=1 对称>0.90、i=2 色温偏移>0.30、i=3 粗糙度<0.50 —— 四条全部命中
+        condition:
+          i === 1 || i === 2
+            ? { operator: ">" as const, value: i === 1 ? 0.90 : 0.30 }
+            : { operator: "<" as const, value: 0.50 },
+        mutation: { op: "replace" as const, value: 0.33 },
+        severity: "P1_WARNING" as const,
+        reason: "序",
+      })),
+    };
+
+    const engine = new PatchEngine(syntheticGrammar);
+    const result = engine.compile(
+      makeRawIR({ negativeSpaceRatio: 0.20, symmetry: 0.95, temperatureBias: 0.55, roughness: 0.10 }),
+    );
+
+    const actual = result.patches.map((p) => p.audit.ruleId);
+    const expected = [...actual].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    expect(actual).toEqual(expected);
+
+    // 显式锁定 ASCII 语义：大写先于下划线，下划线先于小写
+    expect(actual.indexOf("ARULE")).toBeLessThan(actual.indexOf("B_RULE"));
+    expect(actual.indexOf("B_RULE")).toBeLessThan(actual.indexOf("aRULE"));
+  });
+
+  // ==========================================================================
+  // 非碰撞回归
+  // ==========================================================================
+
+  // TC-NONCOLLISION-REGRESSION
+  test("TC-NONCOLLISION-REGRESSION 单规则路径行为不变：softness 仍由 CA-RULE-02 修正为 0.75", () => {
+    const engine = new PatchEngine(loadRealGrammar());
+    const result = engine.compile(makeRawIR({ softness: 0.30 }));
+
+    const onPath = result.patches.filter((p) => p.path === "/lighting/keyLight/softness/value");
+    expect(onPath.length).toBe(1);
+    expect(onPath[0].audit.ruleId).toBe("CA-RULE-02-YUNRUN");
+    expect(result.validated.lighting.keyLight.softness.value).toBe(0.75);
+
+    // 所有 9 条规则仍可解析并被评估
+    expect(result.auditReport.rulesEvaluated).toBe(9);
   });
 });
