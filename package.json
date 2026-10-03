@@ -8,7 +8,8 @@
     "test:contract": "jest tests/contract/ --runInBand",
     "test:all": "npm run test && npm run test:contract",
     "build": "tsc",
-    "validate:schemas": "node scripts/validate-schemas.mjs"
+    "validate:schemas": "node scripts/validate-schemas.mjs",
+    "check:lockfile": "node scripts/check-lockfile-registry.mjs"
   },
   "engines": {
     "node": ">=20.0.0"
