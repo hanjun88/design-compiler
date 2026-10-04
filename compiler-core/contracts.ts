@@ -145,6 +145,37 @@ export type RFC6902Op =
   | { op: "copy"; from: string; path: string; audit: AuditMetadata }
   | { op: "test"; path: string; value: unknown; audit: AuditMetadata };
 
+/**
+ * 同一写入路径上多条 grammar rule 命中时的裁决理由。
+ *
+ * HIGHER_PRIORITY                —— 落败方的 priority 低于胜出方
+ * EQUAL_PRIORITY_IDENTICAL_WRITE —— 与胜出方同为最高 priority 且写入值相同，
+ *                                   由 ruleId 的 ASCII 码位序决出胜者
+ *
+ * 最高 priority 并列但写入值不同的情形不在此列：那会抛
+ * PATCH_ORDER_VIOLATION，不产生任何 resolution 记录。
+ */
+export type CollisionResolutionReason =
+  | "HIGHER_PRIORITY"
+  | "EQUAL_PRIORITY_IDENTICAL_WRITE";
+
+export interface CollisionResolutionLoser {
+  ruleId: string;
+  reason: CollisionResolutionReason;
+}
+
+/**
+ * 一条写入路径的完整裁决记录：一个胜者，一到多个落败者。
+ *
+ * 刻意不携带 value / priority：value 已存在于 patches[] 的对应条目，
+ * priority 由 ruleId 在 grammar pack 中查得 —— 复制任一者都会制造第二事实源。
+ */
+export interface CollisionResolution {
+  path: string;
+  winnerRuleId: string;
+  losers: CollisionResolutionLoser[];
+}
+
 export interface ValidatedComposition {
   focalPoint: ValidatedEstimatedParameter<[number, number]>;
   negativeSpaceRatio: ValidatedEstimatedParameter<number>;
@@ -225,6 +256,11 @@ export interface ValidatedDesignIR {
       actionTaken: "MUTATED" | "TESTED" | "REJECTED_ERROR";
       message: string;
     }>;
+    /**
+     * 同路径碰撞裁决记录。可选以兼容旧产物；新编译器恒输出，无碰撞时为 []。
+     * 落败补丁在应用前即被剔除，故不进入 patches / mutationsApplied / violations。
+     */
+    collisionResolutions?: CollisionResolution[];
   };
 }
 

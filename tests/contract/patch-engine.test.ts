@@ -3,7 +3,13 @@ import addFormats from "ajv-formats";
 import * as fs from "fs";
 import * as path from "path";
 import { PatchEngine, type GrammarRulePack, type GrammarRule } from "../../compiler-core/patch-engine";
-import type { RawDesignIR, ValidatedSceneGraph, RFC6902Op, AuditMetadata } from "../../compiler-core/contracts";
+import type {
+  RawDesignIR,
+  ValidatedSceneGraph,
+  RFC6902Op,
+  AuditMetadata,
+  CollisionResolution,
+} from "../../compiler-core/contracts";
 import { CompilerError, CompilerErrorCode } from "../../compiler-core/error-codes";
 
 // ========== 辅助函数 ==========
@@ -608,5 +614,361 @@ describe("Patch Engine — RFC 6902 AST-to-AST 转译器", () => {
 
     // 所有 9 条规则仍可解析并被评估
     expect(result.auditReport.rulesEvaluated).toBe(9);
+  });
+
+  // ==========================================================================
+  // 碰撞裁决可观测性（auditReport.collisionResolutions）
+  // ==========================================================================
+
+  /** 构造一个同路径多规则的 grammar，priority 与写入值由参数决定 */
+  function makeCollisionGrammar(
+    specs: Array<{ ruleId: string; priority?: number; value: number }>,
+    targetPath = "/composition/negativeSpaceRatio/value",
+  ): GrammarRulePack {
+    return {
+      packName: "test",
+      version: "1.0.0",
+      description: "collision",
+      rules: specs.map((sp) => ({
+        ruleId: sp.ruleId,
+        principle: "测试",
+        category: "composition" as const,
+        targetPath,
+        condition: { operator: "<" as const, value: 0.40 },
+        mutation: { op: "replace" as const, value: sp.value },
+        ...(sp.priority === undefined ? {} : { priority: sp.priority }),
+        severity: "P1_WARNING" as const,
+        reason: "测试",
+      })),
+    };
+  }
+
+  const resolutionsOf = (r: { auditReport: { collisionResolutions?: CollisionResolution[] } }) =>
+    r.auditReport.collisionResolutions;
+
+  // T1: 无碰撞 → 恒输出空数组，不省略
+  test("T1 no collision: collisionResolutions 恒输出且为空数组", () => {
+    const engine = new PatchEngine(loadRealGrammar());
+    const result = engine.compile(makeRawIR({ softness: 0.30 }));
+
+    expect(resolutionsOf(result)).toBeDefined();
+    expect(Array.isArray(resolutionsOf(result))).toBe(true);
+    expect(resolutionsOf(result)).toEqual([]);
+  });
+
+  // T2: P100 vs P0 → HIGHER_PRIORITY
+  test("T2 P100/P0: 高优先级胜出，落败理由为 HIGHER_PRIORITY", () => {
+    const grammar = makeCollisionGrammar([
+      { ruleId: "B-HIGH", priority: 100, value: 0.48 },
+      { ruleId: "A-LOW", priority: 0, value: 0.45 },
+    ]);
+    const result = new PatchEngine(grammar).compile(makeRawIR({ negativeSpaceRatio: 0.30 }));
+
+    expect(result.validated.composition.negativeSpaceRatio.value).toBe(0.48);
+    expect(resolutionsOf(result)).toEqual([
+      {
+        path: "/composition/negativeSpaceRatio/value",
+        winnerRuleId: "B-HIGH",
+        losers: [{ ruleId: "A-LOW", reason: "HIGHER_PRIORITY" }],
+      },
+    ]);
+  });
+
+  // T3: 等优先级 + 同值 → ASCII 胜者 + EQUAL_PRIORITY_IDENTICAL_WRITE
+  test("T3 equal priority + identical write: ASCII 胜者，理由为 EQUAL_PRIORITY_IDENTICAL_WRITE", () => {
+    const grammar = makeCollisionGrammar([
+      { ruleId: "ZZZ-RULE", priority: 50, value: 0.48 },
+      { ruleId: "AAA-RULE", priority: 50, value: 0.48 },
+    ]);
+    const result = new PatchEngine(grammar).compile(makeRawIR({ negativeSpaceRatio: 0.30 }));
+
+    expect(result.validated.composition.negativeSpaceRatio.value).toBe(0.48);
+    expect(resolutionsOf(result)).toEqual([
+      {
+        path: "/composition/negativeSpaceRatio/value",
+        winnerRuleId: "AAA-RULE",
+        losers: [{ ruleId: "ZZZ-RULE", reason: "EQUAL_PRIORITY_IDENTICAL_WRITE" }],
+      },
+    ]);
+  });
+
+  // T4: 等优先级 + 不同值 → 抛错，且无任何部分输出
+  test("T4 equal priority + different write: PATCH_ORDER_VIOLATION，零部分输出", () => {
+    const grammar = makeCollisionGrammar([
+      { ruleId: "AAA-RULE", priority: 5, value: 0.41 },
+      { ruleId: "ZZZ-RULE", priority: 5, value: 0.52 },
+    ]);
+    const engine = new PatchEngine(grammar);
+    const rawIR = makeRawIR({ negativeSpaceRatio: 0.30 });
+    const before = structuredClone(rawIR);
+
+    let thrown: unknown;
+    let returned: unknown;
+    try {
+      returned = engine.compile(rawIR);
+    } catch (e) {
+      thrown = e;
+    }
+
+    expect(thrown).toBeInstanceOf(CompilerError);
+    expect((thrown as CompilerError).code).toBe(CompilerErrorCode.PATCH_ORDER_VIOLATION);
+    // 无返回值 → 无 ValidatedDesignIR、无 auditReport、无 collisionResolutions
+    expect(returned).toBeUndefined();
+    // 输入未被改动（sceneGraph 在裁决之后才构建）
+    expect(rawIR).toEqual(before);
+    expect(rawIR.composition.negativeSpaceRatio.value).toBe(0.30);
+  });
+
+  // T5: P100/P50/P0 → 一条 resolution，两个 loser
+  test("T5 three rules one winner: 单条 resolution 携带两个 loser", () => {
+    const grammar = makeCollisionGrammar([
+      { ruleId: "R2-MID", priority: 50, value: 0.46 },
+      { ruleId: "R1-TOP", priority: 100, value: 0.48 },
+      { ruleId: "R3-LOW", priority: 0, value: 0.44 },
+    ]);
+    const result = new PatchEngine(grammar).compile(makeRawIR({ negativeSpaceRatio: 0.30 }));
+
+    expect(result.validated.composition.negativeSpaceRatio.value).toBe(0.48);
+    const res = resolutionsOf(result)!;
+    expect(res.length).toBe(1);
+    expect(res[0].winnerRuleId).toBe("R1-TOP");
+    expect(res[0].losers).toEqual([
+      { ruleId: "R2-MID", reason: "HIGHER_PRIORITY" },
+      { ruleId: "R3-LOW", reason: "HIGHER_PRIORITY" },
+    ]);
+  });
+
+  // T6: 等优先级同值 loser 与低优先级 loser 混合，理由必须可区分
+  test("T6 mixed losers: 并列同值与低优先级落败的理由分别标注", () => {
+    const grammar = makeCollisionGrammar([
+      { ruleId: "R1-TOP", priority: 100, value: 0.48 },
+      { ruleId: "R2-TOP", priority: 100, value: 0.48 },
+      { ruleId: "R3-LOW", priority: 50, value: 0.44 },
+    ]);
+    const result = new PatchEngine(grammar).compile(makeRawIR({ negativeSpaceRatio: 0.30 }));
+
+    expect(result.validated.composition.negativeSpaceRatio.value).toBe(0.48);
+    const res = resolutionsOf(result)!;
+    expect(res.length).toBe(1);
+    expect(res[0].winnerRuleId).toBe("R1-TOP");
+    expect(res[0].losers).toEqual([
+      { ruleId: "R2-TOP", reason: "EQUAL_PRIORITY_IDENTICAL_WRITE" },
+      { ruleId: "R3-LOW", reason: "HIGHER_PRIORITY" },
+    ]);
+  });
+
+  // T7: 多条碰撞路径 → resolution 按 path 的 ASCII 升序
+  test("T7 multiple collision paths: resolution 按 path ASCII 升序", () => {
+    const grammar: GrammarRulePack = {
+      packName: "test",
+      version: "1.0.0",
+      description: "multi-path",
+      rules: [
+        // 故意让后声明的路径 ASCII 更小，验证输出被显式排序而非沿用声明序
+        {
+          ruleId: "M1-HIGH", principle: "材质", category: "materials",
+          targetPath: "/materials/0/roughness/value",
+          condition: { operator: "<", value: 0.50 },
+          mutation: { op: "replace", value: 0.70 },
+          priority: 100, severity: "P1_WARNING", reason: "材质",
+        },
+        {
+          ruleId: "M2-LOW", principle: "材质", category: "materials",
+          targetPath: "/materials/0/roughness/value",
+          condition: { operator: "<", value: 0.50 },
+          mutation: { op: "replace", value: 0.60 },
+          priority: 0, severity: "P1_WARNING", reason: "材质",
+        },
+        {
+          ruleId: "C1-HIGH", principle: "构图", category: "composition",
+          targetPath: "/composition/negativeSpaceRatio/value",
+          condition: { operator: "<", value: 0.40 },
+          mutation: { op: "replace", value: 0.48 },
+          priority: 100, severity: "P1_WARNING", reason: "构图",
+        },
+        {
+          ruleId: "C2-LOW", principle: "构图", category: "composition",
+          targetPath: "/composition/negativeSpaceRatio/value",
+          condition: { operator: "<", value: 0.40 },
+          mutation: { op: "replace", value: 0.45 },
+          priority: 0, severity: "P1_WARNING", reason: "构图",
+        },
+      ],
+    };
+    const result = new PatchEngine(grammar).compile(
+      makeRawIR({ negativeSpaceRatio: 0.30, roughness: 0.10 }),
+    );
+
+    const paths = resolutionsOf(result)!.map((r) => r.path);
+    expect(paths).toEqual([
+      "/composition/negativeSpaceRatio/value",
+      "/materials/0/roughness/value",
+    ]);
+    const asciiSorted = [...paths].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    expect(paths).toEqual(asciiSorted);
+  });
+
+  // T8: /- 数组追加不参与碰撞
+  test("T8 array append: 两条 /materials/- 追加均 passthrough，不产生 resolution", () => {
+    const material = {
+      role: "accent" as const,
+      baseType: makeParam("wood", 0.80, "scalar"),
+      roughness: makeParam(0.6, 0.80, "normalized"),
+      metalness: makeParam(0.0, 0.80, "normalized"),
+      wear: makeParam(0.3, 0.80, "normalized"),
+    };
+    const grammar: GrammarRulePack = {
+      packName: "test", version: "1.0.0", description: "append",
+      rules: [
+        {
+          ruleId: "ADD-A", principle: "追加", category: "materials",
+          targetPath: "/composition/negativeSpaceRatio/value",
+          condition: { operator: "<", value: 0.40 },
+          mutation: { op: "add", value: material },
+          patches: [{ op: "add", path: "/materials/-", value: material }],
+          severity: "P2_INFO", reason: "追加",
+        },
+        {
+          ruleId: "ADD-B", principle: "追加", category: "materials",
+          targetPath: "/composition/negativeSpaceRatio/value",
+          condition: { operator: "<", value: 0.40 },
+          mutation: { op: "add", value: material },
+          patches: [{ op: "add", path: "/materials/-", value: material }],
+          severity: "P2_INFO", reason: "追加",
+        },
+      ],
+    };
+    const result = new PatchEngine(grammar).compile(makeRawIR({ negativeSpaceRatio: 0.30 }));
+
+    expect(result.validated.materials.length).toBe(3); // 原 1 + 两次追加
+    expect(resolutionsOf(result)).toEqual([]);
+  });
+
+  // T9: move/copy/test 不参与碰撞裁决
+  test("T9 move/copy/test: 非写入类操作被排除在碰撞分组之外", () => {
+    const engine = new PatchEngine(makeStandardGrammar());
+    const ops: RFC6902Op[] = [
+      { op: "test", path: "/composition/symmetry/value", value: 0.85, audit: makeAudit("T-1") },
+      { op: "move", from: "/composition/symmetry", path: "/composition/moved", audit: makeAudit("T-2") },
+      { op: "copy", from: "/composition/symmetry", path: "/composition/copied", audit: makeAudit("T-3") },
+    ];
+    const out = (engine as any).resolveCollisions(ops);
+
+    expect(out.resolutions).toEqual([]);
+    expect(out.winners.length).toBe(3);
+  });
+
+  // T10: 确定性 —— 同输入重复 12 次结果完全一致
+  test("T10 deterministic repeat: 12 次编译的 collisionResolutions 完全一致", () => {
+    const grammar = makeCollisionGrammar([
+      { ruleId: "R1-TOP", priority: 100, value: 0.48 },
+      { ruleId: "R2-TOP", priority: 100, value: 0.48 },
+      { ruleId: "R3-LOW", priority: 50, value: 0.44 },
+    ]);
+    const engine = new PatchEngine(grammar);
+    const rawIR = makeRawIR({ negativeSpaceRatio: 0.30 });
+
+    const first = JSON.stringify(resolutionsOf(engine.compile(rawIR)));
+    for (let i = 0; i < 11; i++) {
+      expect(JSON.stringify(resolutionsOf(engine.compile(rawIR)))).toBe(first);
+    }
+  });
+
+  // T11: 新产物通过 JSON Schema 校验
+  test("T11 schema validation: 含 collisionResolutions 的产物通过 G0 校验", () => {
+    const schema = JSON.parse(
+      fs.readFileSync(
+        path.join(__dirname, "..", "..", "schemas", "validated-design-ir.schema.json"),
+        "utf8",
+      ),
+    );
+    const ajv = new Ajv2020({ strict: false });
+    addFormats(ajv);
+    const validate = ajv.compile(schema);
+
+    const grammar = makeCollisionGrammar([
+      { ruleId: "R1-TOP", priority: 100, value: 0.48 },
+      { ruleId: "R2-TOP", priority: 100, value: 0.48 },
+      { ruleId: "R3-LOW", priority: 50, value: 0.44 },
+    ]);
+    const result = new PatchEngine(grammar).compile(makeRawIR({ negativeSpaceRatio: 0.30 }));
+
+    expect(resolutionsOf(result)!.length).toBe(1);
+    expect(validate(result)).toBe(true);
+    expect(validate.errors).toBeNull();
+  });
+
+  // T12: 旧产物（不含 collisionResolutions）仍通过校验
+  test("T12 old output compatibility: 缺少 collisionResolutions 的产物仍通过 G0 校验", () => {
+    const schema = JSON.parse(
+      fs.readFileSync(
+        path.join(__dirname, "..", "..", "schemas", "validated-design-ir.schema.json"),
+        "utf8",
+      ),
+    );
+    const ajv = new Ajv2020({ strict: false });
+    addFormats(ajv);
+    const validate = ajv.compile(schema);
+
+    const engine = new PatchEngine(loadRealGrammar());
+    const result = engine.compile(makeRawIR({ negativeSpaceRatio: 0.30 }));
+    // 模拟旧编译器产物：删除该字段
+    const legacy = structuredClone(result) as any;
+    delete legacy.auditReport.collisionResolutions;
+
+    expect("collisionResolutions" in legacy.auditReport).toBe(false);
+    expect(validate(legacy)).toBe(true);
+    expect(validate.errors).toBeNull();
+  });
+
+  // T13: loser 仍不进 violations，mutationsApplied 不变
+  test("T13 violations 语义不变: loser 不入 violations，mutationsApplied 仅计落地补丁", () => {
+    const grammar = loadRealGrammar();
+    const engine = new PatchEngine(grammar);
+    const result = engine.compile(makeRawIR({ negativeSpaceRatio: 0.30, roughness: 0.10 }));
+
+    const res = resolutionsOf(result)!;
+    const loserIds = res.flatMap((r) => r.losers.map((l) => l.ruleId));
+    expect(loserIds).toContain("CA-RULE-01-XUSHI");
+    expect(loserIds).toContain("CA-RULE-03-CANGRUN");
+
+    // 落败方既不在 patches 也不在 violations
+    for (const id of loserIds) {
+      expect(result.patches.some((p) => p.audit.ruleId === id)).toBe(false);
+      expect(result.auditReport.violations.some((v) => v.ruleId === id)).toBe(false);
+    }
+    expect(result.auditReport.mutationsApplied).toBe(result.patches.length);
+  });
+
+  // T14: data minimization —— 递归扫描禁止字段
+  test("T14 data minimization: collisionResolutions 不含 value/fromValue/payload 等字段", () => {
+    const grammar = makeCollisionGrammar([
+      { ruleId: "R1-TOP", priority: 100, value: 0.48 },
+      { ruleId: "R2-TOP", priority: 100, value: 0.48 },
+      { ruleId: "R3-LOW", priority: 50, value: 0.44 },
+    ]);
+    const result = new PatchEngine(grammar).compile(makeRawIR({ negativeSpaceRatio: 0.30 }));
+
+    const forbidden = [
+      "value", "winnerValue", "loserValue", "fromValue", "payload",
+      "winnerPriority", "loserPriority", "priority", "timestamp", "uuid", "id",
+    ];
+    const keys = new Set<string>();
+    const walk = (node: unknown): void => {
+      if (Array.isArray(node)) {
+        node.forEach(walk);
+      } else if (node && typeof node === "object") {
+        for (const [k, v] of Object.entries(node)) {
+          keys.add(k);
+          walk(v);
+        }
+      }
+    };
+    walk(resolutionsOf(result));
+
+    expect([...keys].sort()).toEqual(["losers", "path", "reason", "ruleId", "winnerRuleId"]);
+    for (const f of forbidden) {
+      expect(keys.has(f)).toBe(false);
+    }
   });
 });

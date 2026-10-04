@@ -73,6 +73,35 @@
               "message": { "type": "string", "minLength": 1 }
             }
           }
+        },
+        "collisionResolutions": {
+          "type": "array",
+          "description": "同路径碰撞裁决记录；optional 以兼容旧产物，新编译器恒输出（无碰撞时为空数组）。刻意不含 value/priority，避免第二事实源。",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "winnerRuleId", "losers"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "winnerRuleId": { "type": "string", "minLength": 1 },
+              "losers": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["ruleId", "reason"],
+                  "properties": {
+                    "ruleId": { "type": "string", "minLength": 1 },
+                    "reason": {
+                      "type": "string",
+                      "enum": ["HIGHER_PRIORITY", "EQUAL_PRIORITY_IDENTICAL_WRITE"]
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }

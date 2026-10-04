@@ -12,6 +12,8 @@
  * - 100% 纯函数幂等性，严禁外部副作用
  * - 补丁按 audit.ruleId ASCII 码位升序排序（PATCH DETERMINISM，不依赖运行环境 locale）
  * - 同一 targetPath 的多条规则由显式 priority 裁决，而非排序副产品（COLLISION POLICY）
+ * - 裁决结果（胜者/落败者/理由）作为 auditReport.collisionResolutions 暴露，
+ *   使被压住的规则可被观测；落败补丁仍不进入 patches / mutationsApplied / violations
  * - 被 replace/add 变更的度量参数标记为 grammar-derived
  * - ValidatedDesignIR 严禁注入自身 hash（Hash Flow Contract）
  * - sourceRef.rawIRHash 严格透传
@@ -23,6 +25,8 @@ import type {
   ValidatedSceneGraph,
   RFC6902Op,
   AuditMetadata,
+  CollisionResolution,
+  CollisionResolutionReason,
 } from "./contracts";
 import { JsonPointerResolver } from "./json-pointer";
 import { ScoringEngine, type RuleEvaluationInput, type ComplianceScoringWeights } from "./scoring";
@@ -88,6 +92,12 @@ interface RuleEvaluationResult {
   targetFound: boolean;
 }
 
+/** resolveCollisions 的完整返回：胜出补丁与裁决记录一同产出，避免外部可变收集器 */
+interface CollisionResolutionResult {
+  winners: RFC6902Op[];
+  resolutions: CollisionResolution[];
+}
+
 interface ApplyStats {
   mutationsApplied: number;
   testsPassed: number;
@@ -135,8 +145,10 @@ export class PatchEngine {
     // 2. 构建补丁
     const candidatePatches = this.buildPatches(evaluations);
 
-    // 3. 同路径碰撞裁决（COLLISION POLICY）——落败补丁在应用前被剔除
-    const patches = this.resolveCollisions(candidatePatches);
+    // 3. 同路径碰撞裁决（COLLISION POLICY）——落败补丁在应用前被剔除。
+    //    裁决记录与胜出补丁一同返回：失败时整体抛出，不留半截审计。
+    const { winners: patches, resolutions: collisionResolutions } =
+      this.resolveCollisions(candidatePatches);
 
     // 4. 确定性排序（PATCH DETERMINISM）
     const sortedPatches = this.sortPatches(patches);
@@ -175,6 +187,7 @@ export class PatchEngine {
         testsFailed: stats.testsFailed,
         complianceScore,
         violations: stats.violations,
+        collisionResolutions,
       },
     };
   }
@@ -319,7 +332,7 @@ export class PatchEngine {
    *
    * 数组追加（路径以 /- 结尾）与非写入操作（move/copy/test）不参与裁决。
    */
-  private resolveCollisions(patches: RFC6902Op[]): RFC6902Op[] {
+  private resolveCollisions(patches: RFC6902Op[]): CollisionResolutionResult {
     const groups = new Map<string, RFC6902Op[]>();
     const passthrough: RFC6902Op[] = [];
 
@@ -337,6 +350,7 @@ export class PatchEngine {
     }
 
     const winners: RFC6902Op[] = [];
+    const resolutions: CollisionResolution[] = [];
 
     for (const [path, group] of groups) {
       if (group.length === 1) {
@@ -358,10 +372,26 @@ export class PatchEngine {
         );
       }
 
-      winners.push(contenders[0]);
+      const winner = contenders[0];
+      winners.push(winner);
+
+      // 落败者分两类：与胜者并列最高优先级（同值，由 ASCII 决出）、以及优先级更低
+      const losers = group
+        .filter((p) => p !== winner)
+        .map((p) => ({
+          ruleId: p.audit.ruleId,
+          reason: (this.priorityOf(p.audit.ruleId) === maxPriority
+            ? "EQUAL_PRIORITY_IDENTICAL_WRITE"
+            : "HIGHER_PRIORITY") as CollisionResolutionReason,
+        }))
+        .sort((a, b) => compareAscii(a.ruleId, b.ruleId));
+
+      resolutions.push({ path, winnerRuleId: winner.audit.ruleId, losers });
     }
 
-    return [...passthrough, ...winners];
+    resolutions.sort((a, b) => compareAscii(a.path, b.path));
+
+    return { winners: [...passthrough, ...winners], resolutions };
   }
 
   /** 读取规则声明的碰撞优先级，缺省 0 */
