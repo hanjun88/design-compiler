@@ -1,0 +1,50 @@
+name: CI
+
+# Runs the repository's own verification chain on every push to master and on
+# pull requests against it: the ABI gateway suite, the contract suite, the
+# TypeScript build and schema validation. The lockfile host invariant stays in
+# its own workflow (lockfile-registry.yml).
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: build-and-test (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: ABI gateway tests
+        run: npm test
+
+      - name: Contract tests
+        run: npm run test:contract
+
+      - name: Build (tsc)
+        run: npm run build
+
+      - name: Validate schemas
+        run: npm run validate:schemas
