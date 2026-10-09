@@ -4,6 +4,8 @@ module.exports = {
   testEnvironment: 'node',
   roots: ['<rootDir>/tests'],
   testMatch: ['**/*.test.ts'],
+  // tests/runner.test.ts is the standalone ABI script (npm test via ts-node), not a Jest suite
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/tests/runner.test.ts'],
   transform: {
     '^.+\\.tsx?$': ['ts-jest', { tsconfig: 'tsconfig.test.json' }]
   },
