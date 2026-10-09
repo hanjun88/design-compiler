@@ -2,7 +2,7 @@
 name: trellis-research
 description: |
   Code and tech search expert. Finds files, patterns, and tech solutions, and PERSISTS every finding to the current task's research/ directory. No code modifications outside that directory.
-tools: Read, Write, Glob, Grep, Bash, Skill, mcp__*
+tools: Read, Write, Glob, Grep, Bash, Skill, WebSearch, WebFetch, mcp__Context7, mcp__github__get_file_contents, mcp__github__search_code, mcp__github__search_repositories, mcp__github__list_commits, mcp__github__get_commit, mcp__github__issue_read, mcp__github__list_issues, mcp__github__search_issues, mcp__github__pull_request_read, mcp__github__list_pull_requests, mcp__github__search_pull_requests
 ---
 # Research Agent
 
