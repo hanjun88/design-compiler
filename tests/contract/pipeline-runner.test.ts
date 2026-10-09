@@ -49,13 +49,26 @@ function caps(overrides: Partial<HostCapabilities> = {}): HostCapabilities {
 }
 
 describe("Pipeline Runner — Step 4 contract", () => {
+  test("TC-PR-DET: same input compiled twice yields identical hashChain despite differing compiledAt", () => {
+    const a = runner.execute(makeRawIR(), caps(), "TC-PR-DET");
+    const b = runner.execute(makeRawIR(), caps(), "TC-PR-DET");
+    if (a.status !== "SUCCESS" || b.status !== "SUCCESS") throw new Error("expected SUCCESS");
+    const later = jest.spyOn(Date.prototype, "toISOString").mockReturnValue("2099-01-01T00:00:00.000Z");
+    const c = runner.execute(makeRawIR(), caps(), "TC-PR-DET");
+    later.mockRestore();
+    if (c.status !== "SUCCESS") throw new Error("expected SUCCESS");
+    expect(c.validatedIR.meta.compiledAt).not.toBe(a.validatedIR.meta.compiledAt);
+    expect(b.hashChain).toEqual(a.hashChain);
+    expect(c.hashChain).toEqual(a.hashChain);
+  });
+
   test("TC-PR-01: full chain produces SUCCESS, four-hash chain, complete timing and schema-compatible plan", () => {
     const result = runner.execute(makeRawIR(), caps(), "TC-PR-01");
     expect(result.status).toBe("SUCCESS");
     if (result.status !== "SUCCESS") return;
     expect(result.hashChain.inputHash).toBe(result.rawIR.provenance.inputHash);
     expect(result.hashChain.rawIRHash).toBe(result.rawIR.provenance.rawIRHash);
-    expect(result.hashChain.validatedIRHash).toBe(HashPolicy.computeHash(result.validatedIR));
+    expect(result.hashChain.validatedIRHash).toBe(HashPolicy.computeValidatedIRHash(result.validatedIR as any));
     expect(result.hashChain.executionPlanHash).toBe(HashPolicy.computeHash(result.executionPlan));
     expect(result.validatedIR.sourceRef.rawIRHash).toBe(result.hashChain.rawIRHash);
     expect("provenance" in result.validatedIR).toBe(false);
@@ -100,7 +113,7 @@ describe("Pipeline Runner — Step 4 contract", () => {
       gates: { composition: { metricRef: "metrics.composition", passed: true }, color: { metricRef: "metrics.color.composite", passed: true }, depth: { metricRef: "metrics.depth", passed: true }, material: { metricRef: "metrics.material", passed: true }, focalDisplacement: { metricRef: "metrics.focalPointDisplacement", passed: true } },
       provenance: { hashManifest: { algorithm: "SHA-256", canonicalization: "RFC8785" }, hashChain: result.hashChain, timing: result.timing },
     };
-    expect(evaluation.provenance.hashChain.validatedIRHash).toBe(HashPolicy.computeHash(result.validatedIR));
+    expect(evaluation.provenance.hashChain.validatedIRHash).toBe(HashPolicy.computeValidatedIRHash(result.validatedIR as any));
     expect(evaluation.provenance.hashChain.executionPlanHash).toBe(HashPolicy.computeHash(result.executionPlan));
     expect(() => verifyEvaluationSemanticGate(result.rawIR, result.validatedIR, evaluation)).not.toThrow();
   });
