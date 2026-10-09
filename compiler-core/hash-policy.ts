@@ -60,9 +60,9 @@ export class HashPolicy {
     return this.computeHashWithExclusion(rawIR, ["/provenance/rawIRHash"]);
   }
 
-  /** Downstream hash: full RFC8785 entity; never written into ValidatedDesignIR. */
+  /** Downstream hash: RFC8785 entity minus the wall-clock stamp; never written into ValidatedDesignIR. */
   public static computeValidatedIRHash(validatedIR: Record<string, unknown>): string {
-    return this.computeHash(validatedIR);
+    return this.computeHashWithExclusion(validatedIR, ["/meta/compiledAt"]);
   }
 
   /** Downstream hash: full RFC8785 entity; never written into RuntimeExecutionPlan. */
