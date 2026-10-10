@@ -31,6 +31,3 @@ npm-debug.log*
 
 # TypeScript build cache
 *.tsbuildinfo
-
-# 云端会话自动初始化生成的本地工作区（AGENTS.md 规则，不入库）
-.trellis/workspace/claude/
