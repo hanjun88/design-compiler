@@ -11,6 +11,8 @@
 #   - 不覆盖已有 CLAUDE.md：只维护 BEGIN/END 标记之间的受管区块，区块外内容逐字保留；
 #     首次修改前备份为 CLAUDE.md.pre-jing.bak。
 #   - 幂等：重复运行结果逐字节相同。
+#   - Trellis 初始化：扫描少数已知位置（$PWD、其子目录、/home/user/*、/workspace/*），对含
+#     .trellis/scripts/init_developer.py 且尚无 .trellis/.developer 的仓库运行一次 init；已初始化则跳过。
 #   - 软失败：任何错误只打印一行提示并以 0 退出，原有文件保持不变，绝不让环境初始化失败。
 set -u
 
@@ -66,7 +68,9 @@ When a repository you work in contains `.trellis/`, follow its `AGENTS.md` and
 `.trellis/workflow.md`: read the relevant `.trellis/spec/` files before writing
 code, and keep task state under `.trellis/tasks/`. Hooks do not run in
 multi-repository cloud sessions, so run `python3 .trellis/scripts/get_context.py`
-from that repository at the start of a task to load its context.
+from that repository at the start of a task to load its context. If its output
+says "Not initialized", run `python3 .trellis/scripts/init_developer.py claude`
+at once, then run get_context.py again; do not ask first.
 MD
 }
 
@@ -96,5 +100,16 @@ apply() {
   mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
 }
 
+init_trellis() {
+  for root in "$PWD" "$PWD"/* /home/user/* /workspace/*; do
+    [ -f "$root/.trellis/scripts/init_developer.py" ] || continue
+    [ -e "$root/.trellis/.developer" ] && continue
+    ( cd "$root" && python3 .trellis/scripts/init_developer.py claude ) >/dev/null 2>&1 \
+      && echo "jing-agent-tooling: Trellis initialized in $root" >&2 \
+      || echo "jing-agent-tooling: Trellis init failed in $root, continuing" >&2
+  done
+}
+
 ( apply ) || echo "jing-agent-tooling: setup skipped (exit $?), existing files unchanged" >&2
+( init_trellis ) || echo "jing-agent-tooling: Trellis init skipped" >&2
 exit 0
