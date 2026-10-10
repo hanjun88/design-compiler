@@ -19,3 +19,7 @@ If you're using Codex or another agent-capable tool, additional project-scoped h
 Managed by Trellis. Edits outside this block are preserved; edits inside may be overwritten by a future `trellis update`.
 
 <!-- TRELLIS:END -->
+
+## Cloud session setup
+
+If `python3 .trellis/scripts/get_context.py` prints "Not initialized", run `python3 ./.trellis/scripts/init_developer.py claude` once, then rerun `get_context.py`. Do not ask first. The generated `.trellis/workspace/claude/` is local-only and is git-ignored; do not commit it.
