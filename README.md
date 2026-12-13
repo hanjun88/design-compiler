@@ -2,6 +2,8 @@
 
 确定性设计编译器 — 将 AIGC 图像输入编译为可溯源、可验证、可复现的 WebGL 渲染执行计划。
 
+> **English summary.** An MIT-licensed, deterministic design compiler written in TypeScript. It compiles AIGC image input into a traceable, verifiable and reproducible WebGL execution plan through three gates — G1 data gate, G2 grammar engine (RFC 6902 patches) and G3 capability negotiator — under RFC 8785 canonical hashing, a frozen Evaluation ABI `1.0.0`, and no runtime services. Every step is a pure function over validated IR, so the same input always yields the same plan and the same fidelity report. Companion repository: [`chinese-aesthetic-skill`](https://github.com/hanjun88/chinese-aesthetic-skill) supplies the aesthetic constraint sheet this compiler consumes.
+
 ## 架构
 
 ```
@@ -131,4 +133,4 @@ npm run test:contract
 
 ## License
 
-MIT
+[MIT](LICENSE) © Jun Han (hanjun88). Free to use, modify and redistribute with attribution; the license text is the authoritative statement.
